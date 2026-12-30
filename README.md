@@ -55,10 +55,41 @@ delete it to "unlock" anything, the OS releases it when the payload exits.
 front port.** Registering an already-attached adapter can require the payload
 to briefly reset the port, which would drop those devices.
 
-## Adapter configuration
+## Adapter & XR Glasses Configuration
 
-The built-in list covers the onn 7-port adapter (`057e:2003`). Other
-adapters need a config file.
+When `/data/ps5-usbc-dp.conf` is absent, the payload loads the built-in `default`
+profile (5 custom entries alongside Sony's 3 reference entries):
+
+| Profile | USB-PD Range | Devices |
+| :--- | :--- | :--- |
+| `onn` | `057e:2003` | onn 7-port USB-C adapter |
+| `rayneo` | `1bbb:0000-ffff` | RayNeo Air / Air 2 / Air 2s / Air 3s / Air 4 Pro |
+| `xreal` | `3318:0000-ffff` | XREAL Air / Air 2 / One / 1S |
+| `viture` | `35ca:0000-ffff` | VITURE One / Pro / Luma / Beast |
+| `rokid` | `04d2:0000-ffff` | Rokid Air / Max / Max 2 |
+
+Additional built-in presets: `profile=xr-all`, `profile=rayneo-all` (adds `3941:*`
+plus Analogix/Realtek/VIA PD bridge VIDs), and individual PD bridge profiles
+(`bridge-via`, `bridge-realtek`, `bridge-analogix`, `bridge-cypress`, `bridge-ti`,
+`bridge-ite`).
+
+### Read-Only Diagnostic Mode (PS5 Pro / New Firmware / New XR Glasses)
+
+Before enabling writes on a new console revision (such as PS5 Pro) or firmware
+(such as 14.42), run the read-only diagnostic build `ps5-usbc-dp-diag.elf` (or
+set `mode=diagnostic` in `/data/ps5-usbc-dp.conf`). It performs **zero** controller
+or VideoOut writes and logs:
+
+- `kern.osrelease` and `machdep.aeolia.emc.version.*`
+- `[USBC] GET_VERSION` startup history from `kern.msgbuf`
+- `/dev/dce` pipeline status and `libSceVideoOut` flags
+- `/dev/usbc` port layout (`GetPorts`), operating mode (`GetPortMode`), and 3 `GetState` samples
+- `/dev/av_control` connection state, DP link training (`lanes`, `rate`), and parsed EDID + raw block 0 hex dump
+
+All log lines are written to `/data/ps5-usbc-dp.log` **and** streamed to `stdout`
+(visible directly over the `elfldr` port `9021` TCP connection). To contribute a
+new XR glasses model, enable `dump_edid=1` in `/data/ps5-usbc-dp.conf` and attach
+the resulting `/data/ps5-usbc-dp.log`.
 
 ### Finding your adapter's ID
 

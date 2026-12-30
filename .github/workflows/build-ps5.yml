@@ -15,9 +15,13 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
-      LLVM_CONFIG: /usr/bin/llvm-config-20
+      # Pinned ps5-payload-dev/sdk commit that includes 14.23, 14.40, and 14.42
+      # kernel offset support (dfcd88c: "Added 14.42 Support").
+      SDK_COMMIT: ca939c8d983adfce23df9d58d803695452424e3b
+      SDK_DIR: ${{ runner.temp }}/ps5-payload-sdk
+      LLVM_CONFIG: /usr/bin/llvm-config-18
 
     steps:
       - name: Check out source
@@ -25,38 +29,48 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install LLVM and PS5 Payload SDK
-        env:
-          SDK_VERSION: v0.42
-          SDK_SHA256: 8cfbc7cd5811e719eb4f0c47eea668d3dc7b40bc8ab11c4a5031d40c23ec02da
+      - name: Install LLVM toolchain and build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-20 lld-20 llvm-20
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 lld-18 llvm-18 cmake ninja-build make git python3 curl ca-certificates
 
-          cd "$RUNNER_TEMP"
-          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
-            "https://github.com/ps5-payload-dev/sdk/releases/download/$SDK_VERSION/ps5-payload-sdk.zip" \
-            --output ps5-payload-sdk.zip
-          echo "$SDK_SHA256  ps5-payload-sdk.zip" | sha256sum --check
-          unzip -q ps5-payload-sdk.zip
-          test -x ps5-payload-sdk/bin/prospero-clang
-          echo "PS5_PAYLOAD_SDK=$RUNNER_TEMP/ps5-payload-sdk" >> "$GITHUB_ENV"
+      - name: Restore cached PS5 Payload SDK
+        id: cache-sdk
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SDK_DIR }}
+          key: ps5-payload-sdk-ubuntu2404-llvm18-${{ env.SDK_COMMIT }}
 
-      - name: Build and package the display payload
+      - name: Build PS5 Payload SDK (14.42 support)
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        run: |
+          git clone https://github.com/ps5-payload-dev/sdk.git "$RUNNER_TEMP/sdk-src"
+          cd "$RUNNER_TEMP/sdk-src"
+          git checkout "$SDK_COMMIT"
+          DESTDIR="$SDK_DIR" PS5_PAYLOAD_SDK="$SDK_DIR" make install
+          DESTDIR="$SDK_DIR" PS5_PAYLOAD_SDK="$SDK_DIR" ./libcxx.sh
+          test -x "$SDK_DIR/bin/prospero-clang++"
+
+      - name: Build and package display + diagnostic payloads
+        env:
+          PS5_PAYLOAD_SDK: ${{ env.SDK_DIR }}
         run: |
           make all
           test -s build/ps5-usbc-dp.elf
-          llvm-readelf-20 -d build/ps5-usbc-dp.elf | grep -F '[libSceVideoOut.sprx]'
+          test -s build/ps5-usbc-dp-diag.elf
+          llvm-readelf-18 -d build/ps5-usbc-dp.elf | grep -F '[libSceVideoOut.sprx]'
+          llvm-readelf-18 -d build/ps5-usbc-dp-diag.elf | grep -F '[libSceVideoOut.sprx]'
 
-          mkdir "$RUNNER_TEMP/display"
-          cp build/ps5-usbc-dp.elf ps5-usbc-dp.conf README.md "$RUNNER_TEMP/display/"
+          mkdir -p "$RUNNER_TEMP/display"
+          cp build/ps5-usbc-dp.elf build/ps5-usbc-dp-diag.elf ps5-usbc-dp.conf README.md "$RUNNER_TEMP/display/"
           cd "$RUNNER_TEMP/display"
-          sha256sum ps5-usbc-dp.elf ps5-usbc-dp.conf README.md > SHA256SUMS
+          sha256sum ps5-usbc-dp.elf ps5-usbc-dp-diag.elf ps5-usbc-dp.conf README.md > SHA256SUMS
 
-      - name: Upload PS5 USB-C DP
+      - name: Upload PS5 USB-C DP artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: PS5-USB-C-DP-11.60
+          name: PS5-USB-C-DP-14.42
           path: ${{ runner.temp }}/display/
           if-no-files-found: error
           retention-days: 14

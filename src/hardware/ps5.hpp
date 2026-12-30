@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/report.hpp"
 #include "types.hpp"
 
 #include <cstdint>
@@ -14,6 +15,7 @@ public:
     [[nodiscard]] bool hdmi_ready() const;
     [[nodiscard]] int select_route(DisplayRoute route) const;
     [[nodiscard]] LinkState read_receiver(Receiver& receiver) const;
+    void diagnose(Report& report) const;
 };
 
 [[nodiscard]] bool delay_ms(unsigned milliseconds);

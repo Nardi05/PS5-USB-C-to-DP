@@ -1,5 +1,6 @@
 #include "controller/usb_c_controller.hpp"
 
+#include "controller/controller_profiles.hpp"
 #include "hardware/ps5.hpp"
 
 #include <cerrno>
@@ -55,30 +56,72 @@ constexpr unsigned NormalModeSamples = 8;
 constexpr int64_t InitialObservationLimitMs = 3000;
 constexpr int64_t AfterRegistrationLimitMs = 6000;
 
-bool known_controller() {
-    struct VersionField {
+bool read_emc_version(Report& report, EmcVersion& out, bool verbose_fields) {
+    struct FieldBinding {
         const char* name;
-        uint32_t value;
+        uint32_t* target;
     };
-    constexpr VersionField ExpectedVersion[]{
-        {"major", 1}, {"minor", 24}, {"branch", 4},
-        {"revision", 9182}, {"modify", 32}, {"edition", 69},
+    const FieldBinding fields[]{
+        {"major", &out.major},
+        {"minor", &out.minor},
+        {"branch", &out.branch},
+        {"revision", &out.revision},
+        {"modify", &out.modify},
+        {"edition", &out.edition},
     };
-    for (const auto& field : ExpectedVersion) {
+
+    bool ok = true;
+    for (const auto& field : fields) {
         char key[64];
         std::snprintf(key, sizeof key, "machdep.aeolia.emc.version.%s", field.name);
         uint32_t value = 0;
         size_t size = sizeof value;
-        if (sysctlbyname(key, &value, &size, nullptr, 0) != 0 ||
-            size != sizeof value || value != field.value) return false;
+        const int rc = sysctlbyname(key, &value, &size, nullptr, 0);
+        if (verbose_fields || rc != 0 || size != sizeof value) {
+            report.write("emc_%s=%u rc=%d size=%zu\n", field.name, value, rc, size);
+        }
+        if (rc != 0 || size != sizeof value) {
+            ok = false;
+        } else {
+            *field.target = value;
+        }
     }
-    return true;
+    if (ok) {
+        report.write("emc_version=%u.%u.%u.%u.%u.%u\n",
+                     out.major, out.minor, out.branch,
+                     out.revision, out.modify, out.edition);
+    }
+    return ok;
+}
+
+bool known_controller(Report& report, bool allow_unverified) {
+    EmcVersion version{};
+    if (!read_emc_version(report, version, false)) {
+        report.write("controller_profile=unreadable\n");
+        return false;
+    }
+
+    const auto* profile = match_controller_profile(version);
+    if (profile) {
+        report.write("controller_profile=%s verified=%d\n",
+                     profile->name, profile->verified ? 1 : 0);
+        if (profile->verified) return true;
+    } else {
+        report.write("controller_profile=unknown verified=0\n");
+    }
+
+    if (allow_unverified) {
+        report.write("controller_override=allow_unverified_controller\n");
+        return true;
+    }
+    return false;
 }
 
 struct StartupHistory {
     bool error = false;
     bool version_found = false;
     int version = 0;
+    unsigned usbc_lines = 0;
 };
 
 int hex_digit(char character) {
@@ -96,6 +139,7 @@ int hex_byte(std::string_view text) {
 
 // Inspect only USB-C diagnostics. The kernel log is never copied into a report.
 StartupHistory inspect_startup(std::string_view messages) {
+    constexpr std::string_view UsbcTag = "[USBC]";
     constexpr std::string_view VersionPrefix = "[USBC] GET_VERSION [OK] ";
     constexpr std::string_view VersionSuffix = " => USBC version(OK)";
     constexpr std::string_view VersionError = "[USBC][ERR] GET_VERSION [NG]";
@@ -106,6 +150,7 @@ StartupHistory inspect_startup(std::string_view messages) {
         const auto position = messages.find('[');
         if (position == std::string_view::npos) break;
         messages.remove_prefix(position);
+        if (messages.starts_with(UsbcTag)) ++history.usbc_lines;
         if (messages.starts_with(VersionError) || messages.starts_with(ListError)) {
             history.error = true;
         } else if (messages.starts_with(VersionPrefix)) {
@@ -130,23 +175,47 @@ StartupHistory inspect_startup(std::string_view messages) {
     return history;
 }
 
-bool startup_allows_configuration(Report& report) {
+bool read_startup_history(Report& report, StartupHistory& history) {
     size_t size = 0;
     constexpr size_t MaximumLogSize = 1024 * 1024;
     if (sysctlbyname("kern.msgbuf", nullptr, &size, nullptr, 0) != 0 ||
-        size == 0 || size > MaximumLogSize) return false;
+        size == 0 || size > MaximumLogSize) {
+        report.write("msgbuf_read=failed size=%zu errno=%d\n", size, errno);
+        return false;
+    }
 
     const size_t capacity = size;
     std::unique_ptr<char[]> messages{new (std::nothrow) char[capacity]};
     if (!messages) return false;
     if (sysctlbyname("kern.msgbuf", messages.get(), &size, nullptr, 0) != 0 ||
-        size == 0 || size > capacity) return false;
+        size == 0 || size > capacity) {
+        report.write("msgbuf_read=failed_copy size=%zu errno=%d\n", size, errno);
+        return false;
+    }
 
-    const auto history = inspect_startup({messages.get(), size});
-    report.write("service_version_logged=%d\n", history.version_found);
+    history = inspect_startup({messages.get(), size});
+    report.write("service_version_logged=%d service_version=0x%04x startup_error=%d usbc_msg_lines=%u\n",
+                 history.version_found ? 1 : 0, history.version,
+                 history.error ? 1 : 0, history.usbc_lines);
+    return true;
+}
+
+bool startup_allows_configuration(Report& report) {
+    StartupHistory history{};
+    if (!read_startup_history(report, history)) return false;
     // Boot messages roll off. An absent version leaves validation to the driver;
     // an explicit failure, conflicting version, or old service blocks writes.
     return !history.error && (!history.version_found || history.version >= 0x0103);
+}
+
+void log_port_list(Report& report, const PortList& ports) {
+    report.write("ports_count=%u rsvd=%u,%u,%u\n",
+                 ports.count, ports.reserved[0], ports.reserved[1], ports.reserved[2]);
+    for (unsigned i = 0; i < 4; ++i) {
+        report.write("port_entry[%u]=%u,%u,%u,%u\n", i,
+                     ports.entries[i][0], ports.entries[i][1],
+                     ports.entries[i][2], ports.entries[i][3]);
+    }
 }
 
 } // namespace
@@ -176,6 +245,17 @@ struct UsbCController::PortSample {
     bool video_connected;
 };
 
+const char* UsbCController::setup_result_name(SetupResult result) {
+    switch (result) {
+        case SetupResult::Failed: return "failed";
+        case SetupResult::EmptyPort: return "empty_port";
+        case SetupResult::AdapterAttached: return "adapter_attached";
+        case SetupResult::LinkTraining: return "link_training";
+        case SetupResult::NormalModeUnconfirmed: return "normal_mode_unconfirmed";
+    }
+    return "unknown";
+}
+
 bool UsbCController::open_devices() {
     controller_ = FileDescriptor{open("/dev/usbc", O_RDWR | O_NONBLOCK | O_NOFOLLOW)};
     if (!controller_.valid()) {
@@ -196,9 +276,10 @@ bool UsbCController::open_devices() {
 
     constexpr PortList expected{.count = 1, .reserved = {}, .entries = {{0, 1, 0, 0}}};
     PortList ports{};
-    if (ioctl(controller_.get(), GetPorts, &ports) != 0 ||
-        std::memcmp(&ports, &expected, sizeof ports) != 0) {
-        report_.write("port_error=layout\n");
+    const int rc = ioctl(controller_.get(), GetPorts, &ports);
+    if (rc != 0 || std::memcmp(&ports, &expected, sizeof ports) != 0) {
+        report_.write("port_error=layout rc=%d errno=%d\n", rc, rc != 0 ? errno : 0);
+        if (rc == 0) log_port_list(report_, ports);
         return false;
     }
     return true;
@@ -254,10 +335,95 @@ SetupResult UsbCController::classify(const PortState& state, bool video_connecte
 }
 
 void UsbCController::log_port(unsigned sample, const PortState& state, bool video_connected) const {
-    report_.write("sample=%u conn=%u type=%u vconn=%u power=%u mux=%u orientation=%u "
-                  "alt=%u pin=%u hpd=%u av=%d\n", sample, state.connection, state.type,
+    report_.write("sample=%u port=%u conn=%u type=%u vconn=%u power=%u mux=%u orientation=%u "
+                  "alt=%u pin=%u hpd=%u rsvd=%u,%u av=%d\n",
+                  sample, state.port, state.connection, state.type,
                   state.vconn, state.power, state.mux, state.orientation,
-                  state.alternate_mode, state.pin_assignment, state.hotplug_detect, video_connected);
+                  state.alternate_mode, state.pin_assignment, state.hotplug_detect,
+                  state.reserved[0], state.reserved[1], video_connected ? 1 : 0);
+}
+
+void UsbCController::diagnose() {
+    report_.write("=== diagnostic_start readonly=1 ===\n");
+
+    char osrelease[64]{};
+    size_t os_len = sizeof(osrelease) - 1;
+    if (sysctlbyname("kern.osrelease", osrelease, &os_len, nullptr, 0) == 0) {
+        report_.write("kern_osrelease=%s\n", osrelease);
+    }
+
+    EmcVersion version{};
+    if (read_emc_version(report_, version, true)) {
+        const auto* profile = match_controller_profile(version);
+        report_.write("controller_profile=%s verified=%d\n",
+                      profile ? profile->name : "unknown",
+                      profile && profile->verified ? 1 : 0);
+    }
+
+    StartupHistory history{};
+    static_cast<void>(read_startup_history(report_, history));
+
+    display_.diagnose(report_);
+
+    // Open /dev/usbc strictly O_RDONLY in diagnostic mode so no write ioctl is possible.
+    FileDescriptor usbc{open("/dev/usbc", O_RDONLY | O_NONBLOCK | O_NOFOLLOW)};
+    if (!usbc.valid()) {
+        report_.write("diag_usbc open_rdonly_errno=%d\n", errno);
+        // Some drivers require O_RDWR even for read ioctls; retry O_RDWR only if EACCES/EINVAL,
+        // still strictly issuing only read-only ioctls below.
+        usbc = FileDescriptor{open("/dev/usbc", O_RDWR | O_NONBLOCK | O_NOFOLLOW)};
+        if (!usbc.valid()) {
+            report_.write("diag_usbc open_rdwr_errno=%d\n", errno);
+            report_.write("=== diagnostic_end ===\n");
+            return;
+        }
+        report_.write("diag_usbc opened=rdwr_readonly_ops\n");
+    } else {
+        report_.write("diag_usbc opened=rdonly\n");
+    }
+
+    struct stat attrs{};
+    if (fstat(usbc.get(), &attrs) == 0) {
+        report_.write("diag_usbc is_chr=%d mode=0%03o\n",
+                      S_ISCHR(attrs.st_mode) ? 1 : 0, attrs.st_mode & 0777);
+    }
+
+    PortList ports{};
+    const int ports_rc = ioctl(usbc.get(), GetPorts, &ports);
+    report_.write("diag_usbc_ports rc=%d errno=%d\n", ports_rc, ports_rc != 0 ? errno : 0);
+    if (ports_rc == 0) log_port_list(report_, ports);
+
+    PortModeRequest mode_req{};
+    const int mode_rc = ioctl(usbc.get(), GetPortMode, &mode_req);
+    report_.write("diag_usbc_mode rc=%d errno=%d port=%u mode=%u rsvd=%u,%u\n",
+                  mode_rc, mode_rc != 0 ? errno : 0,
+                  mode_req.port, mode_req.mode, mode_req.reserved[0], mode_req.reserved[1]);
+
+    FileDescriptor av{open("/dev/av_control", O_RDONLY | O_NONBLOCK | O_NOFOLLOW)};
+    constexpr auto GetState = _IOWR(0xb9, 13, PortState);
+    for (unsigned s = 1; s <= 3; ++s) {
+        if (s > 1) static_cast<void>(delay_ms(SampleIntervalMs));
+        PortState state{};
+        const int st_rc = ioctl(usbc.get(), GetState, &state);
+        uint32_t av_conn = UINT32_MAX;
+        int av_rc = -1;
+        if (av.valid()) {
+            const ConnectionQuery q{1, 0, &av_conn};
+            av_rc = ioctl(av.get(), GetConnection, &q);
+        }
+        if (st_rc != 0) {
+            report_.write("diag_sample=%u state_rc=%d errno=%d\n", s, st_rc, errno);
+            continue;
+        }
+        const bool video_conn = (av_rc == 0 && av_conn == 1);
+        log_port(s, state, video_conn);
+        report_.write("diag_classify=%s\n", setup_result_name(classify(state, video_conn)));
+    }
+
+    static_cast<void>(av.close());
+    static_cast<void>(usbc.close());
+    report_.write("=== diagnostic_end ===\n");
+    static_cast<void>(report_.flush());
 }
 
 SetupResult UsbCController::observe_port(PortState& initial, Observation phase) {
@@ -344,12 +510,12 @@ SetupResult UsbCController::recheck_before_write(const PortState& initial) {
     return result;
 }
 
-SetupResult UsbCController::reconnect_adapter() {
+SetupResult UsbCController::reconnect_adapter(unsigned settle_ms) {
     // Even an unsuccessful ioctl may reach the controller. Always request normal
     // mode before reporting or returning; only that recovery request is retried.
     const int detect = set_mode(Mode::DetectOnly);
     const int detect_error = detect != 0 ? errno : 0;
-    const bool waited = detect == 0 && delay_ms(1000);
+    const bool waited = detect == 0 && delay_ms(settle_ms);
     int normal = set_mode(Mode::Normal);
     const int normal_error = normal != 0 ? errno : 0;
     bool retried = normal != 0;
@@ -374,14 +540,16 @@ SetupResult UsbCController::reconnect_adapter() {
             normal = set_mode(Mode::Normal);
         }
     }
-    report_.write("request=detect mode=3 rc=%d errno=%d waited=%d\n", detect, detect_error, waited);
+    report_.write("request=detect mode=3 rc=%d errno=%d waited=%d settle_ms=%u\n",
+                  detect, detect_error, waited, settle_ms);
     report_.write("request=normal mode=5 rc=%d first_errno=%d retried=%d\n", normal, normal_error, retried);
     report_.write("verified_normal=%d last_mode=%u\n", verified, last_mode);
     if (!verified) return SetupResult::NormalModeUnconfirmed;
     return detect != 0 || normal != 0 || !waited ? SetupResult::Failed : SetupResult::AdapterAttached;
 }
 
-SetupResult UsbCController::prepare(const SupportedDevices& devices) {
+SetupResult UsbCController::prepare(const SupportedDevices& devices,
+                                    const config::RuntimeOptions& options) {
     PortState initial{};
     auto result = observe_port(initial, Observation::BeforeRegistration);
     if (result == SetupResult::LinkTraining) report_.write("setup=link_starting no_write=1\n");
@@ -402,11 +570,20 @@ SetupResult UsbCController::prepare(const SupportedDevices& devices) {
         result = observe_port(initial, Observation::AfterRegistration);
     if (result != SetupResult::AdapterAttached) return result;
     result = recheck_before_write(initial);
-    return result == SetupResult::AdapterAttached ? reconnect_adapter() : result;
+    return result == SetupResult::AdapterAttached
+               ? reconnect_adapter(options.reconnect_settle_ms)
+               : result;
 }
 
-SetupResult UsbCController::configure(const SupportedDevices& devices) {
-    if (!known_controller()) {
+SetupResult UsbCController::configure(const SupportedDevices& devices,
+                                      const config::RuntimeOptions& options) {
+#ifdef PS5_USBC_DIAGNOSTIC_ONLY
+    static_cast<void>(devices);
+    static_cast<void>(options);
+    report_.write("setup=blocked_by_diagnostic_build\n");
+    return SetupResult::Failed;
+#else
+    if (!known_controller(report_, options.allow_unverified_controller)) {
         report_.write("setup=unsupported_controller\n");
         return SetupResult::Failed;
     }
@@ -414,12 +591,13 @@ SetupResult UsbCController::configure(const SupportedDevices& devices) {
         report_.write("setup=history_unavailable_or_unsafe\n");
         return SetupResult::Failed;
     }
-    auto result = open_devices() ? prepare(devices) : SetupResult::Failed;
+    auto result = open_devices() ? prepare(devices, options) : SetupResult::Failed;
     const bool av_closed = av_control_.close();
     const bool controller_closed = controller_.close();
     if ((!av_closed || !controller_closed) && result != SetupResult::NormalModeUnconfirmed)
         result = SetupResult::Failed;
     return result;
+#endif
 }
 
 } // namespace usbc::controller

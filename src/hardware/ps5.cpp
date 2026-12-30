@@ -1,6 +1,7 @@
 #include "hardware/ps5.hpp"
 
 #include "core/file_descriptor.hpp"
+#include "display/edid_info.hpp"
 
 #include <cerrno>
 #include <cstdio>
@@ -141,6 +142,72 @@ LinkState DisplayHardware::read_receiver(Receiver& receiver) const {
         }
     }
     return device.close() ? state : LinkState::Error;
+}
+
+void DisplayHardware::diagnose(Report& report) const {
+    {
+        FileDescriptor device{open("/dev/dce", O_RDONLY)};
+        if (!device.valid()) {
+            report.write("diag_dce open_errno=%d\n", errno);
+        } else {
+            alignas(16) uint32_t status[4]{0, UINT32_MAX, UINT32_MAX, 0};
+            const PipelineQuery query{PrimaryPipelineQuery, 0, 0, sizeof status, status, 0};
+            const int rc = ioctl(device.get(), GetPipeline, &query);
+            const int err = rc != 0 ? errno : 0;
+            report.write("diag_dce ioctl_rc=%d errno=%d status=%u,%u,%u,%u\n",
+                         rc, err, status[0], status[1], status[2], status[3]);
+            static_cast<void>(device.close());
+        }
+    }
+
+    {
+        alignas(32) uint32_t flags[8]{
+            UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+            UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+        };
+        const int rc = sceVideoOutSysGetPipelineStatus(flags, nullptr);
+        report.write("diag_videoout rc=0x%08x flags=%u,%u,%u,%u,%u,%u,%u,%u\n",
+                     static_cast<unsigned>(rc),
+                     flags[0], flags[1], flags[2], flags[3],
+                     flags[4], flags[5], flags[6], flags[7]);
+    }
+
+    {
+        FileDescriptor device{open("/dev/av_control", O_RDONLY | O_NONBLOCK | O_NOFOLLOW)};
+        if (!device.valid()) {
+            report.write("diag_av open_errno=%d\n", errno);
+            return;
+        }
+        for (uint32_t port = 0; port <= 1; ++port) {
+            uint32_t state = UINT32_MAX;
+            const AvQuery query{port, 0, &state};
+            const int rc = ioctl(device.get(), GetConnection, &query);
+            const int err = rc != 0 ? errno : 0;
+            report.write("diag_av_conn port=%u rc=%d errno=%d state=%u\n", port, rc, err, state);
+        }
+
+        const int usbc_conn = connection_status(device.get());
+        if (usbc_conn == 1) {
+            alignas(32) uint32_t training_status[16]{};
+            const AvQuery training{UsbCPort, 0, training_status};
+            const int tr_rc = ioctl(device.get(), GetTraining, &training);
+            const int tr_err = tr_rc != 0 ? errno : 0;
+            report.write("diag_av_training rc=%d errno=%d lanes=%u rate=%u raw2=0x%x raw3=0x%x\n",
+                         tr_rc, tr_err, training_status[0], training_status[1],
+                         training_status[2], training_status[3]);
+
+            alignas(32) uint8_t edid_blocks[1024]{};
+            uint8_t block_count = 0;
+            const EdidQuery edid{UsbCPort, edid_blocks, &block_count};
+            const int ed_rc = ioctl(device.get(), GetEdid, &edid);
+            const int ed_err = ed_rc != 0 ? errno : 0;
+            report.write("diag_av_edid rc=%d errno=%d blocks=%u\n", ed_rc, ed_err, block_count);
+            if (ed_rc == 0 && block_count > 0) {
+                display::log_edid_summary(report, edid_blocks, block_count, true);
+            }
+        }
+        static_cast<void>(device.close());
+    }
 }
 
 } // namespace usbc::hardware

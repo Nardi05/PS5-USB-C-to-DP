@@ -10,7 +10,8 @@ namespace usbc {
 // write failure; the destructor also closes it on an early return.
 class Report {
 public:
-    explicit Report(FILE* stream) noexcept : stream_(stream) {}
+    explicit Report(FILE* stream, bool mirror_stdout = true) noexcept
+        : stream_(stream), mirror_stdout_(mirror_stdout) {}
     ~Report() { static_cast<void>(close()); }
 
     Report(const Report&) = delete;
@@ -19,15 +20,23 @@ public:
     void write(const char* format, ...) const __attribute__((format(printf, 2, 3))) {
         va_list arguments;
         va_start(arguments, format);
+        if (mirror_stdout_) {
+            va_list copy;
+            va_copy(copy, arguments);
+            std::vfprintf(stdout, format, copy);
+            va_end(copy);
+        }
         std::vfprintf(stream_, format, arguments);
         va_end(arguments);
     }
 
     [[nodiscard]] bool flush() const noexcept {
+        if (mirror_stdout_) static_cast<void>(std::fflush(stdout));
         return std::fflush(stream_) == 0 && std::ferror(stream_) == 0;
     }
 
     [[nodiscard]] bool close() noexcept {
+        if (mirror_stdout_) static_cast<void>(std::fflush(stdout));
         if (!stream_) return true;
         FILE* stream = std::exchange(stream_, nullptr);
         const bool written = std::ferror(stream) == 0;
@@ -36,6 +45,7 @@ public:
 
 private:
     FILE* stream_;
+    bool mirror_stdout_;
 };
 
 } // namespace usbc

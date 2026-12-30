@@ -16,6 +16,7 @@
 namespace {
 
 constexpr char ConfigurationPath[] = "/data/ps5-usbc-dp.conf";
+constexpr char DiagnosticTriggerPath[] = "/data/ps5-usbc-dp.diag";
 constexpr char LockPath[] = "/data/ps5-usbc-dp.lock";
 constexpr char ReportPath[] = "/data/ps5-usbc-dp.log";
 
@@ -52,12 +53,15 @@ int main() {
     // but unreadable file must reach the parser and fail instead of being ignored.
     struct stat configuration_status{};
     const bool config_absent = lstat(ConfigurationPath, &configuration_status) != 0 && errno == ENOENT;
+    struct stat diag_status{};
+    const bool force_diagnostic = lstat(DiagnosticTriggerPath, &diag_status) == 0;
 
     usbc::hardware::DisplayHardware display;
     usbc::controller::UsbCController controller(report, display);
     usbc::display::DisplaySession session(report, display, controller);
-    const bool completed =
-        session.run(config_absent ? std::nullopt : std::optional<std::string_view>{ConfigurationPath});
+    const bool completed = session.run(
+        config_absent ? std::nullopt : std::optional<std::string_view>{ConfigurationPath},
+        force_diagnostic);
 
     const bool unlocked = lock.release();
     report.write("complete=%d lock_released=%d\n", completed, unlocked);

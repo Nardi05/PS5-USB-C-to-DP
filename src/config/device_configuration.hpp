@@ -1,5 +1,6 @@
 #pragma once
 
+#include "config/xr_profiles.hpp"
 #include "core/report.hpp"
 #include "types.hpp"
 
@@ -10,11 +11,12 @@ namespace usbc::config {
 
 class DeviceConfiguration {
 public:
-    // An absent path selects the built-in adapter. An existing configuration
-    // replaces that adapter, while retaining the controller reference entries.
-    // On failure, devices is unchanged and the report explains the problem.
+    // An absent path selects the built-in default profile group (onn + major XR
+    // glasses brands). An existing configuration replaces those entries while
+    // retaining the three Sony reference entries. On failure, devices and
+    // options are unchanged and the report explains the problem.
     static bool load(Report& report, std::optional<std::string_view> path,
-                     SupportedDevices& devices);
+                     SupportedDevices& devices, RuntimeOptions& options);
 };
 
 } // namespace usbc::config

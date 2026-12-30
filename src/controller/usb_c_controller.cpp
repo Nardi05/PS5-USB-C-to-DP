@@ -94,6 +94,7 @@ bool read_emc_version(Report& report, EmcVersion& out, bool verbose_fields) {
     return ok;
 }
 
+#ifndef PS5_USBC_DIAGNOSTIC_ONLY
 bool known_controller(Report& report, bool allow_unverified) {
     EmcVersion version{};
     if (!read_emc_version(report, version, false)) {
@@ -116,6 +117,7 @@ bool known_controller(Report& report, bool allow_unverified) {
     }
     return false;
 }
+#endif
 
 struct StartupHistory {
     bool error = false;
@@ -200,6 +202,7 @@ bool read_startup_history(Report& report, StartupHistory& history) {
     return true;
 }
 
+#ifndef PS5_USBC_DIAGNOSTIC_ONLY
 bool startup_allows_configuration(Report& report) {
     StartupHistory history{};
     if (!read_startup_history(report, history)) return false;
@@ -207,6 +210,7 @@ bool startup_allows_configuration(Report& report) {
     // an explicit failure, conflicting version, or old service blocks writes.
     return !history.error && (!history.version_found || history.version >= 0x0103);
 }
+#endif
 
 void log_port_list(Report& report, const PortList& ports) {
     report.write("ports_count=%u rsvd=%u,%u,%u\n",

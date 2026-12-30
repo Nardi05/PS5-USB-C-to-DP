@@ -20,7 +20,6 @@ jobs:
       # Pinned ps5-payload-dev/sdk commit that includes 14.23, 14.40, and 14.42
       # kernel offset support (dfcd88c: "Added 14.42 Support").
       SDK_COMMIT: ca939c8d983adfce23df9d58d803695452424e3b
-      SDK_DIR: ${{ runner.temp }}/ps5-payload-sdk
       LLVM_CONFIG: /usr/bin/llvm-config-18
 
     steps:
@@ -39,12 +38,13 @@ jobs:
         id: cache-sdk
         uses: actions/cache@v4
         with:
-          path: ${{ env.SDK_DIR }}
+          path: ${{ runner.temp }}/ps5-payload-sdk
           key: ps5-payload-sdk-ubuntu2404-llvm18-${{ env.SDK_COMMIT }}
 
       - name: Build PS5 Payload SDK (14.42 support)
         if: steps.cache-sdk.outputs.cache-hit != 'true'
         run: |
+          SDK_DIR="$RUNNER_TEMP/ps5-payload-sdk"
           git clone https://github.com/ps5-payload-dev/sdk.git "$RUNNER_TEMP/sdk-src"
           cd "$RUNNER_TEMP/sdk-src"
           git checkout "$SDK_COMMIT"
@@ -53,9 +53,8 @@ jobs:
           test -x "$SDK_DIR/bin/prospero-clang++"
 
       - name: Build and package display + diagnostic payloads
-        env:
-          PS5_PAYLOAD_SDK: ${{ env.SDK_DIR }}
         run: |
+          export PS5_PAYLOAD_SDK="$RUNNER_TEMP/ps5-payload-sdk"
           make all
           test -s build/ps5-usbc-dp.elf
           test -s build/ps5-usbc-dp-diag.elf
